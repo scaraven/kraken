@@ -379,6 +379,7 @@ inductive Effects
   | done (a : MachineState)
   | unimplemented (msg : String)
   | gp_unaligned (addr : BitVec 64) (w : Nat)
+  | gp_noncanonical (target : BitVec 64)
   -- loads and stores *outside* the data memory, eg. MMIO, might still affect the data memory:
   -- for instance, MMIO reads/writes at certain device register addresses might change what
   -- data memory the process logically owns vs what memory is owned by devices
@@ -432,6 +433,13 @@ def MachineData.load
 def isAligned (bytes : Nat) (addr : BitVec 64) : Bool :=
   addr.toNat % bytes == 0
 
+def canonicalAddrWidth : Nat := 48
+
+-- This assumes 4-level paging. I have left out 5-level paging (bits 63:56 are identical),
+-- so as not to introduce extra complexity, but this can be easily extended if desired.
+def isCanonical (addr : BitVec 64) : Bool :=
+  (addr.setWidth canonicalAddrWidth).signExtend 64 == addr
+
 -- Legacy SSE instructions are generally stricter about alignment requirements,
 -- while AVX (VEX-encoded) instructions can mostly deal with unaligned
 -- addresses (https://discourse.llvm.org/t/memory-alignment-model-on-avx-avx2-and-avx-512-targets/34705).
@@ -464,31 +472,7 @@ def MachineData.storeAvx (s : MachineData) (addr : BitVec 64) {w : AvxWidth} (v 
           ret { s with dmem := Mem.storeInt s.dmem addr w.bytes v.toInt }
       | .none => unimplemented "AVX nonmem store not supported")
 
-class Labels where label? : Label → Option Int64
-export Labels (label?)
-
-/-- `L₁ ⊆ L₂` means every label resolved by `L₁` resolves to the same address in `L₂`. -/
-instance : HasSubset Labels where
-  Subset L₁ L₂ := ∀ l a, L₁.label? l = some a → L₂.label? l = some a
-
--- This prevents proofs from reasoning about the concrete value of
--- unresolvedLabel -- see
--- https://leanprover.zulipchat.com/#narrow/channel/639556-Kraken/topic/non-existing.20labels.20resolve.20to.20address.20.28-1.29/near/630167467
--- for a rationale.
-opaque unresolvedLabel (l : Label) : Int64 :=
-  panic! s!"unresolved label: {l}"
-
-def Labels.label! [Labels] (l : Label) : Int64 :=
-  match label? l with
-  | .some a => a
-  | .none => unresolvedLabel l
-
-export Labels (label!)
-
-@[simp]
-theorem Labels.label!_of_label? {_ : Labels} {l : Label} {a : Int64} (h : label? l = some a) :
-    label! l = a := by
-  simp [label!, h]
+open Kraken (Labels label!)
 
 @[kstep] def ConstExpr.interp! [Labels] : ConstExpr → Std.Rco _root_.Int64 → _root_.Int64
   | .label l, _ => label! l
@@ -577,9 +561,13 @@ def CondCode.interp (cc : CondCode) (s : StatusFlags) : Bool := match cc with
   (o : RelRegOrMem) (s : MachineData) (p : Std.Rco Int64)
   (ret : BitVec 64 → MachineData → Effects) :=
   match o with
+  -- `.rel` targets, like fall-through, are not checked for canonicity.
   | .rel c => ret (p.upper + c.interp! p).toBitVec s
-  | .reg r => ret (s.regs.get r) s
-  | .mem a => s.load ((a.interp s.regs p).zeroExtend _) .W64 ret
+  | .reg r =>
+    let t := s.regs.get r
+    if isCanonical t then ret t s else .gp_noncanonical t
+  | .mem a => s.load ((a.interp s.regs p).zeroExtend _) .W64 (fun t s =>
+    if isCanonical t then ret t s else .gp_noncanonical t)
 
 structure StatusFlags.from_result.Remaining where
   cf : Bool
@@ -931,7 +919,8 @@ set_option maxHeartbeats 1000000
   | .ret =>
     let rsp := s.regs.get64 .rsp
     s.load rsp .W64 (fun ra s =>
-    jmp (.ofBitVec ra) { s with regs := s.regs.set64 .rsp (rsp + 8) })
+    if isCanonical ra then jmp (.ofBitVec ra) { s with regs := s.regs.set64 .rsp (rsp + 8) }
+    else .gp_noncanonical ra)
   | .cld => next { s with df := false }
   | .std => next { s with df := true }
   | nop _ | nopalign _ _ => next s
@@ -1069,16 +1058,11 @@ theorem inert_of_size_zero {prog : Program} [layout : Layout prog] [Labels] {i :
   | byteArray bs => simp [Directive.interp, ByteArray.isEmpty, show bs.size = 0 from hz]
   | word bytes _ => simp [Directive.interp, show bytes = 0 from hz]
 
-@[instance_reducible]
-def Executable.labels (e : Executable) : Labels :=
-  { label? l := e.withAddresses.findSome?
-      (fun {directive, addr, ..} => if directive = .label l then .some addr else .none) }
-
 def Executable.directivesFromLabel (e : Executable) (l : Label) : List (Kraken.Sized Directive) :=
   e.program.dropWhile (·.directive != .label l)
 
 def Executable.step (e : Executable) (s : MachineState) (ret : MachineState → Effects) : Effects :=
-  let := Executable.labels e
+  let := e.labels
   Directives.interp (e.directivesAtAddress s.pc) s.data s.pc (fun pc s => ret ⟨s, pc⟩)
 
 -- -- Concrete evaluators for expedient testing
@@ -1091,6 +1075,7 @@ where
     | .done s => eval e s until_
     | .unimplemented msg => .error msg
     | .gp_unaligned addr w => .error s!"#GP: Memory op at {repr addr} did not have mandatory alignment of {w}"
+    | .gp_noncanonical target => .error s!"#GP: Branch to non-canonical address {repr target}"
     | .require_read_access _ ok => handleEffects (ok ())
     | .require_write_access _ ok => handleEffects (ok ())
     | .require_exec_access _ ok => handleEffects (ok ())
