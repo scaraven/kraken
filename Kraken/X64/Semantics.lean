@@ -462,9 +462,10 @@ def MachineData.storeAvx (s : MachineData) (addr : BitVec 64) {w : AvxWidth} (v 
           ret { s with dmem := Mem.storeInt s.dmem addr w.bytes v.toInt }
       | .none => unimplemented "AVX nonmem store not supported")
 
-open Kraken (Labels label!)
+open Kraken (Labels label! gotSlot!)
 @[kstep] def ConstExpr.interp! [Labels] : ConstExpr → Std.Rco _root_.Int64 → _root_.Int64
   | .label l, _ => label! l
+  | .gotSlot l, _ => gotSlot! l
   | .int64 i, _ => i
   | .before_current_instruction, r => r.lower
   | .after_current_instruction, r => r.upper
@@ -545,6 +546,12 @@ def CondCode.interp (cc : CondCode) (s : StatusFlags) : Bool := match cc with
   | .imm8 v => (v.interp! p).toBitVec.take _
 @[kstep] def ShiftCountExpr.interpMasked [Labels] (c : ShiftCountExpr) (s : MachineData) (p : Std.Rco Int64) (w : Width) : Nat :=
   (c.interp s p).toNat &&& match w with | .W64 => 0x3f | _ => 0x1f -- "masked to 5 bits (or 6 bits with a 64-bit operand)"
+
+@[kstep] def BitOffset.interp {w} [Labels] (offset : BitOffset w) (s : MachineData)
+    (p : Std.Rco Int64) : Nat :=
+  match offset with
+  | .reg r => (s.regs.get r).toNat % w.bits
+  | .imm v => ((v.interp! p).toBitVec.take 8).toNat % w.bits
 
 @[kstep] def RelRegOrMem.interp [Labels] [AddressSize]
   (o : RelRegOrMem) (s : MachineData) (p : Std.Rco Int64)
@@ -945,6 +952,20 @@ set_option maxHeartbeats 1000000
     let count := (s.regs.get cnt).toNat &&& (match w with | .W64 => 0x3f | _ => 0x1f)
     let v := a.sshiftRight count
     next (s.setReg dst v))
+  | .bt base offset =>
+    if w == .W8 then .unimplemented "8-bit bt" else
+    let bit := offset.interp s p
+    let cf := (s.regs.get base).getLsbD bit
+    undefined (fun status : StatusFlags =>
+    next { s with status := { status with cf, zf := s.status.zf } })
+  | .bts base offset =>
+    if w == .W8 then .unimplemented "8-bit bts" else
+    let bit := offset.interp s p
+    let a := s.regs.get base
+    let cf := a.getLsbD bit
+    let v := a ||| ((1 : w.type) <<< bit)
+    undefined (fun status : StatusFlags =>
+    next ({ s with status := { status with cf, zf := s.status.zf } }.setReg base v))
   | .jcc cc l =>
     if cc.interp s.status
     then jmp (label! l) s
@@ -1106,18 +1127,22 @@ theorem inert_of_size_zero {prog : Program} [layout : Layout prog] [Labels] {i :
 def Executable.directivesFromLabel (e : Executable) (l : Label) : List (Kraken.Sized Directive) :=
   e.program.dropWhile (·.directive != .label l)
 
-def Executable.step (e : Executable) (s : MachineState) (ret : MachineState → Effects) : Effects :=
-  let := e.labels
+/-- One step at `s.pc`, resolving symbolic constants with `labels`: by default the executable's
+own labels and no GOT slots (`Executable.labels e gotSlot` supplies GOT slots). -/
+def Executable.step (e : Executable) (s : MachineState) (ret : MachineState → Effects)
+    (labels : Labels := e.labels) : Effects :=
+  let := labels
   Directives.interp (e.directivesAtAddress s.pc) s.data s.pc (fun pc s => ret ⟨s, pc⟩)
 
 -- -- Concrete evaluators for expedient testing
 
-partial def Executable.eval (e : Executable) (s : MachineState) (until_ : MachineState → Bool) : Except String (MachineState) :=
-  if until_ s then .ok s else handleEffects (Executable.step e s .done)
+partial def Executable.eval (e : Executable) (s : MachineState) (until_ : MachineState → Bool)
+    (labels : Labels := e.labels) : Except String MachineState :=
+  if until_ s then .ok s else handleEffects (Executable.step e s .done labels)
 where
   handleEffects es :=
     match es with
-    | .done s => eval e s until_
+    | .done s => eval e s until_ labels
     | .unimplemented msg => .error msg
     | .gp_unaligned addr w => .error s!"#GP: Memory op at {repr addr} did not have mandatory alignment of {w}"
     | .require_read_access _ ok => handleEffects (ok ())

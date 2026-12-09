@@ -4,8 +4,9 @@ import Kraken.Tactics
 import Kraken.X64.OmniSemantics
 import Kraken.X64.Parser
 import Kraken.X64.Semantics
+import Kraken.X64.WP.Basic
 
-open Kraken (Layout WellFormedLayout)
+open Kraken (Layout WellFormedLayout Labels gotSlot?)
 open Kraken.X64.Parser
 
 private def kprologueTestProgram : Program := []
@@ -67,3 +68,64 @@ example [layout : WellFormedLayout kstepJumpProgram] (s : MachineData) :
   kprologue kstepJumpProgram with s
   sym => kstep; tactic =>
   exact .done _ ⟨rfl, rfl⟩
+
+private def gotLoad : Instr := ⸨instr| movq f@GOTPCREL(%rip), %rax ⸩
+
+private def gotExecutable : Executable :=
+  { startAddr := 0x20, program := [{ directive := .instr gotLoad, size := 6 }] }
+
+/-- The GOT slot address of `f@GOTPCREL(%rip)` does not depend on where the instruction is. -/
+private theorem gotAddr_eq [Labels] (hslot : gotSlot? "f" = some 0x1000) (regs : Reg64s) :
+    (letI : AddressSize := ⟨.W64⟩
+     AddrExpr.interp ⸨mem| f@GOTPCREL(%rip) ⸩ regs ⟨0x20, 0x26⟩) = 0x1000 := by
+  simp only [AddrExpr.interp, ConstExpr.interp!, Kraken.Labels.gotSlot!_of_gotSlot? hslot]
+  decide
+
+private theorem gotLoad_all [Labels] (s : MachineData) (value : Int)
+    (hslot : gotSlot? "f" = some 0x1000)
+    (hmem : Mem.loadInt s.dmem 0x1000 8 = some value) :
+    (gotLoad.interp s ⟨0x20, 0x26⟩
+      (fun s' => .done ⟨s', 0x26⟩) (fun a s' => .done ⟨s', a⟩)).All
+      (fun st => st.pc = 0x26 ∧ st.data.regs.rax.toBitVec = BitVec.ofInt 64 value) := by
+  simp only [gotLoad, Instr.interp, Operation.interp, Operand.interp, RegOrMem.interp,
+    gotAddr_eq hslot, Effects.All]
+  change (s.load 0x1000 .W64 _).All _
+  unfold MachineData.load
+  rw [Effects.All_require_read_access, hmem]
+  exact ⟨rfl, rfl⟩
+
+example (slots : Label → Option Int64) (s : MachineData) (value : Int)
+    (hslot : slots "f" = some 0x1000)
+    (hmem : Mem.loadInt s.dmem 0x1000 8 = some value) :
+    step1 gotExecutable slots ⟨s, 0x20⟩
+      (fun st => st.pc = 0x26 ∧ st.data.regs.rax.toBitVec = BitVec.ofInt 64 value) := by
+  letI := gotExecutable.labels slots
+  have hd : gotExecutable.directivesAtAddress 0x20 =
+      [{ directive := .instr gotLoad, size := 6 }] := by
+    simp [gotExecutable, Kraken.Executable.directivesAtAddress,
+      Kraken.Executable.withAddresses.eq_1, Kraken.Executable.withAddresses.eq_2]
+  simpa [step1, Executable.step, hd, Directives.interp, Directive.interp] using
+    gotLoad_all s value hslot hmem
+
+example [Host] {k : Nat} (s : MachineData) (value : Int)
+    (hd : [.instr gotLoad].IsInfixAt Host.prog k)
+    (hpc : Host.addrOf k = 0x20) (hnext : Host.addrOf (k + 1) = 0x26)
+    (hslot : gotSlot? "f" = some 0x1000)
+    (hmem : Mem.loadInt s.dmem 0x1000 8 = some value) :
+    Eventually (step1 Host.exe Host.gotSlot)
+      (fun st => st.pc = 0x26 ∧ st.data.regs.rax.toBitVec = BitVec.ofInt 64 value)
+      ⟨s, Host.addrOf k⟩ := by
+  apply Host.eventually_of_interp hd
+  rw [hpc, hnext]
+  exact gotLoad_all s value hslot hmem
+
+private def gotAddressProgram : Program := ⸨prog| leaq f@GOTPCREL(%rip), %rax ⸩
+
+example [layout : WellFormedLayout gotAddressProgram]
+    (slots : Label → Option Int64) (slot : Int64) (s : MachineData)
+    (hslot : @Labels.gotSlot? (gotAddressProgram.toExecutable.labels slots) "f" = some slot) :
+    Eventually (step1 gotAddressProgram.toExecutable slots) (fun _ => True) ⟨s, layout.start⟩ := by
+  kprologue gotAddressProgram with s
+  sym => kstep 1; tactic =>
+  rw [Kraken.Labels.gotSlot!_of_gotSlot? hslot]
+  exact .done _ trivial

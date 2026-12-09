@@ -12,6 +12,7 @@ theorem ConstExpr.interp!_mono (e : ConstExpr) (hb : ∀ l ∈ e.usedLabels, (L�
     (p : Std.Rco Int64) : @ConstExpr.interp! L₁ e p = @ConstExpr.interp! L₂ e p := by
   induction e with
   | label l => exact Labels.label!_mono hL (hb l List.mem_cons_self)
+  | gotSlot l => exact Labels.gotSlot!_mono hL l
   | add e1 e2 ih1 ih2 | sub e1 e2 ih1 ih2 =>
     simp only [usedLabels, List.mem_append] at hb
     simp only [interp!, ih1 fun l hl => hb l (.inl hl), ih2 fun l hl => hb l (.inr hl)]
@@ -84,6 +85,13 @@ theorem ShiftCountExpr.interpMasked_mono (c : ShiftCountExpr)
     @ShiftCountExpr.interpMasked L₁ c s p w = @ShiftCountExpr.interpMasked L₂ c s p w := by
   simp only [ShiftCountExpr.interpMasked, ShiftCountExpr.interp_mono hL c hb]
 
+theorem BitOffset.interp_mono {w} (o : BitOffset w)
+    (hb : ∀ l ∈ o.usedLabels, (L₁.label? l).isSome) (s : MachineData) (p : Std.Rco Int64) :
+    @BitOffset.interp w L₁ o s p = @BitOffset.interp w L₂ o s p := by
+  cases o with
+  | reg => rfl
+  | imm c => simp only [BitOffset.interp, ConstExpr.interp!_mono hL c hb]
+
 theorem RelRegOrMem.interp_mono [AddressSize] (o : RelRegOrMem)
     (hb : ∀ l ∈ o.usedLabels, (L₁.label? l).isSome) (s : MachineData) (p : Std.Rco Int64)
     (ret : BitVec 64 → MachineData → Effects) :
@@ -111,7 +119,7 @@ theorem Operation.interp_mono [address_size : AddressSize] {w} (i : Operation w)
         | exact hb _ List.mem_cons_self) only
       [Operation.interp, Labels.label!_mono hL, ConstExpr.interp!_mono hL, RegOrMem.interp_mono hL,
        Operand.interp_mono hL, MachineData.set_mono hL, AddrExpr.interp_mono hL,
-       ShiftCountExpr.interpMasked_mono hL, RelRegOrMem.interp_mono hL]
+       ShiftCountExpr.interpMasked_mono hL, RelRegOrMem.interp_mono hL, BitOffset.interp_mono hL]
 
 theorem AvxOperation.interp_mono [address_size : AddressSize] {w} (i : AvxOperation w)
     (hb : ∀ l ∈ i.usedLabels, (L₁.label? l).isSome) (p : Std.Rco Int64) (s : MachineData)

@@ -6,6 +6,8 @@ public import Kraken.X64.Syntax
 
 def ConstExpr.usedLabels : ConstExpr → List Label
   | .label l => [l]
+  -- GOT slots are resolved outside the program (`Labels.gotSlot?`), not by its labels.
+  | .gotSlot _ => []
   | .int64 _ | .before_current_instruction | .after_current_instruction => []
   | .add a b | .sub a b => a.usedLabels ++ b.usedLabels
 
@@ -27,6 +29,10 @@ def ShiftCountExpr.usedLabels : ShiftCountExpr → List Label
   | .cl => []
   | .imm8 c => c.usedLabels
 
+def BitOffset.usedLabels {w} : BitOffset w → List Label
+  | .reg _ => []
+  | .imm c => c.usedLabels
+
 def RelRegOrMem.usedLabels : RelRegOrMem → List Label
   | .rel c => c.usedLabels
   | .reg _ => []
@@ -46,6 +52,7 @@ def Operation.usedLabels {w} : Operation w → List Label
   | .lea _ a => a.usedLabels
   | .shl d c | .shr d c | .sar d c | .rol d c | .ror d c | .rcl d c | .rcr d c
   | .shld d _ c | .shrd d _ c => d.usedLabels ++ c.usedLabels
+  | .bt _ o | .bts _ o => o.usedLabels
   | .jcc _ l => [l]
   | .jmp t | .call t => t.usedLabels
   | .movs _ | .stos _ | .bswap _ | .cld | .std | .ret | .nop _ | .nopalign _ _ => []

@@ -14,12 +14,18 @@ namespace Kraken
 
 abbrev Label := String
 
-class Labels where label? : Label → Option Int64
-export Labels (label?)
+/-- Address resolution for symbolic constants: `label? l` is the address of the code label `l`,
+and `gotSlot? l` is the address of the GOT slot that holds the address of the external symbol `l`
+(an `l@GOTPCREL` operand). GOT slots are not part of the program; they default to unresolved. -/
+class Labels where
+  label? : Label → Option Int64
+  gotSlot? : Label → Option Int64 := fun _ => none
+export Labels (label? gotSlot?)
 
-/-- `L₁ ⊆ L₂` means every label resolved by `L₁` resolves to the same address in `L₂`. -/
+/-- `L₁ ⊆ L₂` means every label resolved by `L₁` resolves to the same address in `L₂`, and both
+resolve GOT slots alike. -/
 instance : HasSubset Labels where
-  Subset L₁ L₂ := ∀ l a, L₁.label? l = some a → L₂.label? l = some a
+  Subset L₁ L₂ := (∀ l a, L₁.label? l = some a → L₂.label? l = some a) ∧ L₁.gotSlot? = L₂.gotSlot?
 
 -- This prevents proofs from reasoning about the concrete value of
 -- unresolvedLabel -- see
@@ -35,6 +41,26 @@ def Labels.label! [Labels] (l : Label) : Int64 :=
 
 export Labels (label!)
 
+/-- Like `unresolvedLabel`, for GOT slots: proofs cannot rely on its value. -/
+opaque unresolvedGotSlot (l : Label) : Int64 :=
+  panic! s!"unresolved GOT slot: {l}"
+
+def Labels.gotSlot! [Labels] (l : Label) : Int64 :=
+  match gotSlot? l with
+  | .some a => a
+  | .none => unresolvedGotSlot l
+
+export Labels (gotSlot!)
+
+@[simp]
+theorem Labels.gotSlot!_of_gotSlot? {_ : Labels} {l : Label} {a : Int64}
+    (h : gotSlot? l = some a) : gotSlot! l = a := by
+  simp [gotSlot!, h]
+
+theorem Labels.gotSlot!_mono {L₁ L₂ : Labels} (hL : L₁ ⊆ L₂) (l : Label) :
+    @Labels.gotSlot! L₁ l = @Labels.gotSlot! L₂ l := by
+  simp only [Labels.gotSlot!, hL.2]
+
 @[simp]
 theorem Labels.label!_of_label? {_ : Labels} {l : Label} {a : Int64} (h : label? l = some a) :
     label! l = a := by
@@ -44,7 +70,7 @@ theorem Labels.label!_mono {L₁ L₂ : Labels} (hL : L₁ ⊆ L₂) {l : Label}
     (h : (L₁.label? l).isSome) :
     @Labels.label! L₁ l = @Labels.label! L₂ l := by
   obtain ⟨a, ha⟩ := Option.isSome_iff_exists.mp h
-  rw [Labels.label!_of_label? ha, Labels.label!_of_label? (hL l a ha)]
+  rw [Labels.label!_of_label? ha, Labels.label!_of_label? (hL.1 l a ha)]
 
 instance : Repr ByteArray where reprPrec _ _ := "<opaque byte array>"
 
@@ -365,9 +391,11 @@ def Directive.isLabel (lbl : Label) : Directive Instr Const → Bool
   cases d <;> simp [Directive.isLabel]
 
 @[instance_reducible]
-def Executable.labels (e : Executable Instr Const) : Labels :=
+def Executable.labels (e : Executable Instr Const)
+    (gotSlot : Label → Option Int64 := fun _ => none) : Labels :=
   { label? l := e.withAddresses.findSome?
-      fun {directive, addr, ..} => if directive.isLabel l then .some addr else .none }
+      fun {directive, addr, ..} => if directive.isLabel l then .some addr else .none
+    gotSlot? := gotSlot }
 
 theorem Executable.withAddresses_findSome?_label_mk :
     ∀ (program : List (Sized (Directive Instr Const))) (startAddr : Int64) (lbl : Label) (k : Nat),
@@ -397,8 +425,10 @@ theorem Layout.map_directive_apply (prog : Program Instr Const) [l : Layout prog
 /-- If `k` is the index of the first `.label lbl` directive in `p`, looking up `lbl` in
 `p.toExecutable.labels` yields `some (p.toExecutable.addrOf k)`. -/
 theorem label?_eq_some_addrOf {p : Program Instr Const} [l : Layout p] {lbl : Label} {k : Nat}
-    (hk : p.findIdx? (·.isLabel lbl) = some k) :
-    @Labels.label? (Executable.labels p.toExecutable) lbl = some (p.toExecutable.addrOf k) := by
+    (hk : p.findIdx? (·.isLabel lbl) = some k)
+    (gotSlot : Label → Option Int64 := fun _ => none) :
+    @Labels.label? (Executable.labels p.toExecutable gotSlot) lbl =
+      some (p.toExecutable.addrOf k) := by
   apply Executable.withAddresses_findSome?_label_mk
   rw [← l.map_directive_apply p, List.findIdx?_map] at hk
   exact hk
@@ -487,7 +517,8 @@ theorem Program.toExecutable_append_withAddresses (p₁ p₂ : Program Instr Con
     simp only [List.getElem?_mapIdx, hadr, Layout.size_drop]
 
 theorem label?_eq_some_mem {p : Program Instr Const} [Layout p] {l : Label} {a : Int64}
-    (h : (Executable.labels p.toExecutable).label? l = some a) : l ∈ Program.labels p := by
+    {gotSlot : Label → Option Int64}
+    (h : (Executable.labels p.toExecutable gotSlot).label? l = some a) : l ∈ Program.labels p := by
   obtain ⟨x, hx, hfx⟩ := List.exists_of_findSome?_eq_some h
   have hd : x.directive = .label l := by
     rcases x with ⟨d, _, _⟩; dsimp only at hfx; split at hfx <;> simp_all
@@ -496,26 +527,28 @@ theorem label?_eq_some_mem {p : Program Instr Const} [Layout p] {l : Label} {a :
   exact List.mem_filterMap.mpr ⟨.label l, hmem, rfl⟩
 
 theorem label?_isSome_of_mem {p : Program Instr Const} [Layout p] {l : Label}
-    (h : l ∈ Program.labels p) : ((Executable.labels p.toExecutable).label? l).isSome := by
+    (h : l ∈ Program.labels p) (gotSlot : Label → Option Int64 := fun _ => none) :
+    ((Executable.labels p.toExecutable gotSlot).label? l).isSome := by
   obtain ⟨k, hk⟩ := Option.isSome_iff_exists.mp (show (p.findIdx? (·.isLabel l)).isSome by
     obtain ⟨d, hd, hdl⟩ := List.mem_filterMap.mp h
     cases d <;> simp_all [List.findIdx?_isSome])
-  rw [label?_eq_some_addrOf hk]
+  rw [label?_eq_some_addrOf hk gotSlot]
   rfl
 
-theorem labels_append_left_subset (p₁ p₂ : Program Instr Const) [layout : Layout (p₁ ++ p₂)] :
+theorem labels_append_left_subset (p₁ p₂ : Program Instr Const) [layout : Layout (p₁ ++ p₂)]
+    (gotSlot : Label → Option Int64 := fun _ => none) :
     letI := layout.take p₁
-    Executable.labels p₁.toExecutable ⊆ Executable.labels (p₁ ++ p₂).toExecutable := by
-  intro lbl a ha
+    Executable.labels p₁.toExecutable gotSlot ⊆ Executable.labels (p₁ ++ p₂).toExecutable gotSlot := by
+  refine ⟨fun lbl a ha => ?_, rfl⟩
   change List.findSome? _ _ = some a at ha ⊢
   rw [Program.toExecutable_append_withAddresses p₁ p₂ (l := layout), List.findSome?_append, ha]
   rfl
 
 theorem labels_append_right_subset (p₁ p₂ : Program Instr Const)
-    [layout : WellFormedLayout (p₁ ++ p₂)] :
+    [layout : WellFormedLayout (p₁ ++ p₂)] (gotSlot : Label → Option Int64 := fun _ => none) :
     letI := layout.drop p₁
-    Executable.labels p₂.toExecutable ⊆ Executable.labels (p₁ ++ p₂).toExecutable := by
-  intro lbl a ha
+    Executable.labels p₂.toExecutable gotSlot ⊆ Executable.labels (p₁ ++ p₂).toExecutable gotSlot := by
+  refine ⟨fun lbl a ha => ?_, rfl⟩
   change List.findSome? _ _ = some a at ha ⊢
   rw [Program.toExecutable_append_withAddresses p₁ p₂ (l := layout.toLayout),
     List.findSome?_append]
@@ -523,9 +556,9 @@ theorem labels_append_right_subset (p₁ p₂ : Program Instr Const)
   | none => exact ha
   | some _ =>
     have hmem₁ : lbl ∈ Program.labels p₁ := by
-      letI := layout.toLayout.take p₁; exact label?_eq_some_mem h₁
+      letI := layout.toLayout.take p₁; exact label?_eq_some_mem (gotSlot := gotSlot) h₁
     have hmem₂ : lbl ∈ Program.labels p₂ := by
-      letI := layout.toLayout.drop p₁; exact label?_eq_some_mem ha
+      letI := layout.toLayout.drop p₁; exact label?_eq_some_mem (gotSlot := gotSlot) ha
     have hnodup : (Program.labels p₁ ++ Program.labels p₂).Nodup := by
       simpa [Program.labels, List.filterMap_append] using layout.unique_labels
     exact absurd rfl ((List.nodup_append.mp hnodup).2.2 lbl hmem₁ lbl hmem₂)

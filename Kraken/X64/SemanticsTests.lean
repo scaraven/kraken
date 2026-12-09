@@ -58,7 +58,7 @@ private def wrapping : MachineData :=
 /-! `cld`/`std` write only the direction flag. -/
 
 private def runOp (op : Operation .W64) (s : MachineData) : Option MachineData :=
-  let : Labels := ⟨fun _ => none⟩
+  let : Labels := { label? := fun _ => none }
   let : AddressSize := ⟨.W64⟩
   match op.interp ⟨0, 1⟩ s (fun s => .done ⟨s, 1⟩) (fun _ _ => .unimplemented "jump") with
   | .done st => some st.data
@@ -76,7 +76,7 @@ private def busy : MachineData :=
 
 /-! `interp!` and `jcc` resolve labels through the `Labels` instance. -/
 
-@[instance_reducible] private def known : Labels := ⟨fun l => if l == "known" then some 16 else none⟩
+@[instance_reducible] private def known : Labels := { label? := fun l => if l == "known" then some 16 else none }
 
 #guard (letI := known; ConstExpr.interp! (.add (.label "known") (.int64 4)) ⟨0, 5⟩) == 20
 
@@ -84,3 +84,138 @@ private def busy : MachineData :=
     Operation.interp (w := .W64) (.jcc .z "known") ⟨0, 2⟩ { s with status := { s.status with zf := true } } (fun st => .done ⟨st, 2⟩) (fun a st => .done ⟨st, a⟩)) with
   | .done st => st.pc == 16
   | _ => false
+
+private def bitFlags : List StatusFlags :=
+  (List.range 64).map fun n => NondetSupportingType.from_hash (UInt64.ofNat n)
+
+#guard ([Operation.bt (.low .rax .W64) (.imm (.int64 0)),
+    .bts (.low .rax .W64) (.imm (.int64 0))].all fun op =>
+  let : Labels := { label? := fun _ => none }
+  let : AddressSize := ⟨.W64⟩
+  match op.interp ⟨0, 1⟩ busy (fun st => .done ⟨st, 1⟩)
+      (fun _ _ => .unimplemented "jump") with
+  | @Effects.undefined _ .statusFlags k =>
+    bitFlags.all fun flags =>
+      match k flags with
+      | .done st => st.data.status == { flags with cf := true, zf := busy.status.zf }
+      | _ => false
+  | _ => false)
+
+#guard ([Operation.bt (.low .rax .W8) (.imm (.int64 0)),
+    .bts .ah (.reg .ah)].all fun op =>
+  let : Labels := { label? := fun _ => none }
+  let : AddressSize := ⟨.W64⟩
+  match op.interp ⟨0, 1⟩ busy (fun st => .done ⟨st, 1⟩)
+      (fun _ _ => .unimplemented "jump") with
+  | .unimplemented _ => true
+  | _ => false)
+
+-- A symbolic bit offset is resolved through `Labels`: `offset + 1` selects bit 2 (set in
+-- `rax = 7`) when `offset = 1`, and bit 3 (clear) when `offset = 2`.
+#guard [(1, true), (2, false)].all fun (off, cf) =>
+  match (letI : Labels := { label? := fun l => if l == "offset" then some off else none }
+    letI : AddressSize := ⟨.W64⟩
+    Operation.interp (.bt (.low .rax .W64) (.imm (.add (.label "offset") (.int64 1))))
+      ⟨0, 1⟩ busy (fun st => .done ⟨st, 1⟩) (fun _ _ => .unimplemented "jump")) with
+  | @Effects.undefined _ .statusFlags k =>
+    match k busy.status with
+    | .done st => st.data.status.cf == cf
+    | _ => false
+  | _ => false
+
+private abbrev gotLabels : Labels :=
+  { label? := fun l => if l == "f" then some 0x7000 else none
+    gotSlot? := fun l => if l == "f" then some 0x1000 else none }
+
+private def gotState : MachineData :=
+  { s with
+    dmem := Mem.storeInt (Mem.storeInt (Mem.storeInt s.dmem 0x1000 8 0x5000)
+      0x1018 8 0x6000) 0x1020 8 0x9000
+    regs := { rax := 0x8000, rsp := 0x1020 } }
+
+private def evalInstr (i : Instr) (st : MachineData := gotState)
+    (labels : Labels := gotLabels) : Except String MachineState :=
+  let e := Program.fakeLayout [.instr i]
+  e.eval ⟨st, e.addrOf 0⟩ (fun st => st.pc != e.addrOf 0) labels
+
+private def callResult (i : Instr) (target : Int64) (labels : Labels := gotLabels) : Bool :=
+  (evalInstr i gotState labels).toOption.map (fun st =>
+    st.pc == target && st.data.regs.rsp == 0x1018 &&
+    (Mem.loadInt st.data.dmem 0x1018 8).map (BitVec.ofInt 64) ==
+      some ((Program.fakeLayout [.instr i]).addrOf 1).toBitVec) == some true
+
+private def gotAddr : AddrExpr :=
+  { base := some .rip, idx := none, disp := .sub (.gotSlot "f") .after_current_instruction }
+
+private def gotMov : Instr :=
+  .regular .W64 .W64 (.mov (.reg (.low .rax .W64)) (.mem gotAddr))
+
+private def gotCall : Instr := .regular .W64 .W64 (.call (.mem gotAddr))
+private def gotJump : Instr := .regular .W64 .W64 (.jmp (.mem gotAddr))
+
+#guard (evalInstr gotMov).toOption.map (·.data.regs.rax) == some 0x5000
+#guard (evalInstr (.regular .W64 .W64 (.lea (.low .rax .W64) gotAddr))).toOption.map
+  (·.data.regs.rax) == some 0x1000
+#guard (evalInstr (.regular .W64 .W64 (.lea (.low .rax .W64)
+  { base := some .rip, idx := none, disp := .sub (.label "f") .after_current_instruction }))).toOption.map
+  (·.data.regs.rax) == some 0x7000
+#guard (evalInstr gotJump).toOption.map (fun st =>
+  st.pc == 0x5000 && st.data == gotState) == some true
+#guard (evalInstr (.regular .W64 .W64 (.jmp (.reg (.low .rax .W64))))).toOption.map (fun st =>
+  st.pc == 0x8000 && st.data == gotState) == some true
+#guard (evalInstr (.regular .W64 .W64 (.jmp (.mem
+  { base := some (.reg .rsp), idx := none })))).toOption.map (·.pc) == some 0x9000
+#guard callResult gotCall 0x5000
+#guard callResult (.regular .W64 .W64 (.call (.reg (.low .rax .W64)))) 0x8000
+#guard callResult (.regular .W64 .W64 (.call (.reg (.low .rsp .W64)))) 0x1020
+#guard callResult (.regular .W64 .W64 (.call (.mem { base := some (.reg .rsp), idx := none }))) 0x9000
+#guard callResult (.regular .W64 .W64 (.call (.mem
+  { base := some (.reg .rsp), idx := none, disp := .int64 (-8) }))) 0x6000
+#guard callResult gotCall 0x6000 { gotLabels with gotSlot? := fun _ => some 0x1018 }
+
+-- An unresolved GOT slot, like an unresolved label, denotes an opaque address
+-- (garbage in, garbage out).
+example : (letI : Labels := { gotLabels with gotSlot? := fun _ => none }
+    ConstExpr.interp! (.gotSlot "f") ⟨0x20, 0x26⟩) = Kraken.unresolvedGotSlot "f" := rfl
+
+#guard (evalInstr gotMov gotState
+  { gotLabels with label? := fun _ => none }).toOption.map (·.data.regs.rax) == some 0x5000
+
+#guard accessChecks (letI := gotLabels; letI : AddressSize := ⟨.W64⟩
+    (RegOrMem.mem gotAddr : RegOrMem .W64).interp
+      gotState ⟨0x20, 0x26⟩ (fun v st => .done ⟨st.setReg (.low .rax .W64) v, 0x26⟩)) ==
+  some ([(0x1000, 0x1008)], [])
+
+#guard match (letI := gotLabels; letI : AddressSize := ⟨.W64⟩
+    (RegOrMem.mem gotAddr : RegOrMem .W64).interp
+      { gotState with dmem := {} } ⟨0x20, 0x26⟩ (fun _ st => .done ⟨st, 0x26⟩)) with
+  | .require_read_access _ ok =>
+    match ok () with
+    | .nonmem_load _ addr w _ => addr == 0x1000 && w == .W64
+    | _ => false
+  | _ => false
+
+-- `f@GOTPCREL(%rip)` denotes the slot address, whatever the instruction's address.
+#guard ([Int64.ofInt 0, 0x26, -1].all fun pc =>
+  [Int64.ofInt 0x1000, -8].all fun slot =>
+    letI : Labels := { gotLabels with gotSlot? := fun l => if l == "f" then some slot else none }
+    letI : AddressSize := ⟨.W64⟩
+    gotAddr.interp gotState.regs ⟨0, pc⟩ == slot.toBitVec)
+
+#guard
+  let e := Program.fakeLayout [.instr gotMov, .instr gotJump]
+  (e.eval ⟨gotState, e.addrOf 0⟩ (fun st => st.pc == 0x5000) gotLabels).toOption.map
+    (fun st => st.data.regs.rax == 0x5000 && st.pc == 0x5000) == some true
+
+#guard (letI := gotLabels; ConstExpr.interp! (.gotSlot "f") ⟨0x20, 0x26⟩) == 0x1000
+#guard (letI := gotLabels; ConstExpr.interp! (.add (.gotSlot "f") (.int64 8)) ⟨0x20, 0x26⟩) == 0x1008
+-- GOT slots and code labels are separate namespaces.
+#guard (letI := gotLabels; ConstExpr.interp! (.label "f") ⟨0x20, 0x26⟩) == 0x7000
+
+#guard
+  let d : Directive := .word 8 (.gotSlot "missing")
+  let e := Program.fakeLayout [d]
+  e.program.map (·.directive) == [d] &&
+    match e.eval ⟨gotState, e.startAddr⟩ (fun _ => false) with
+    | .error msg => msg == s!"Unimplemented: execution reached data word at {e.startAddr}"
+    | .ok _ => false

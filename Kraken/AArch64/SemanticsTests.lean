@@ -7,7 +7,7 @@ open Kraken (Labels)
 
 /-! `interp!` and `B_cond` resolve labels through the `Labels` instance. -/
 
-@[instance_reducible] private def known : Labels := ⟨fun l => if l == "known" then some 16 else none⟩
+@[instance_reducible] private def known : Labels := { label? := fun l => if l == "known" then some 16 else none }
 
 #guard (letI := known; ConstExpr.interp! (.add (.label "known") (.int64 4)) ⟨0, 5⟩) == 20
 
